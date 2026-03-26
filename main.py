@@ -1,0 +1,124 @@
+"""
+main.py — Entry point for the FP16 vs 1.58-bit BitNet benchmark on MNIST.
+
+Usage:
+    python main.py                    # defaults: 5 epochs, batch 512
+    python main.py --epochs 10 --batch_size 256
+    python main.py --cpu              # force CPU (slow but works without a GPU)
+"""
+
+import argparse
+import torch
+
+from dataset import get_dataloaders
+from models import build_fp16_model, build_bitnet_model, count_params, model_size_mb
+from trainer import train_and_evaluate, BenchmarkResult
+from report import print_report, save_json
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="FP16 vs 1.58-bit BitNet benchmark — MNIST")
+    p.add_argument("--epochs",     type=int, default=5,   help="training epochs per model")
+    p.add_argument("--batch_size", type=int, default=512, help="mini-batch size")
+    p.add_argument("--lr",         type=float, default=3e-4)
+    p.add_argument("--cpu",        action="store_true",   help="force CPU execution")
+    p.add_argument("--no_amp",     action="store_true",   help="disable automatic mixed precision")
+    p.add_argument("--output",     type=str,  default="results.json")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    device = torch.device("cpu") if args.cpu else (
+        torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    )
+    use_amp = not args.no_amp
+
+    print()
+    print("╔══════════════════════════════════════════════════════════════════════╗")
+    print("║           FP16  vs  1.58-bit BitNet  —  MNIST Benchmark              ║")
+    print("╚══════════════════════════════════════════════════════════════════════╝")
+    print(f"  Device      : {device}  {'(AMP enabled)' if use_amp and device.type == 'cuda' else ''}")
+    print(f"  Epochs      : {args.epochs}")
+    print(f"  Batch size  : {args.batch_size}")
+    print()
+
+    if device.type == 'cpu':
+        print("  ⚠  Running on CPU — VRAM stats will be 0, but speed/accuracy ratios are valid.")
+        print()
+
+    # -- Data ----------------------------------------------------------------
+    print("  Loading MNIST …")
+    train_loader, test_loader = get_dataloaders(batch_size=args.batch_size)
+    print(f"  Train batches: {len(train_loader)}   Test batches: {len(test_loader)}")
+    print()
+
+    # =========================================================================
+    #  FP16 model
+    # =========================================================================
+    print("━" * 72)
+    print("  [1/2]  Training FP16 model …")
+    print("━" * 72)
+
+    fp16_model = build_fp16_model()
+    # Weights stay in FP32; AMP autocast handles FP16 compute automatically.
+    # Manually casting to .half() breaks GradScaler ("cannot unscale FP16 grads").
+
+    fp16_result = BenchmarkResult(
+        model_name="FP16",
+        param_count=count_params(fp16_model),
+        model_size_mb=model_size_mb(fp16_model, quantized=False),
+        model_size_quantized_mb=model_size_mb(fp16_model, quantized=False),
+    )
+
+    train_and_evaluate(
+        fp16_model, train_loader, test_loader,
+        fp16_result,
+        epochs=args.epochs, lr=args.lr,
+        device=device, use_amp=use_amp,
+    )
+
+    # =========================================================================
+    #  1.58-bit BitNet model
+    # =========================================================================
+    print()
+    print("━" * 72)
+    print("  [2/2]  Training 1.58-bit BitNet model …")
+    print("━" * 72)
+
+    # Free fp16 model from GPU before loading bitnet
+    del fp16_model
+    if device.type == 'cuda':
+        torch.cuda.empty_cache()
+
+    bitnet_model = build_bitnet_model()
+    # Latent weights stay FP32; AMP handles FP16 compute. GradScaler requires FP32 params.
+
+    bitnet_result = BenchmarkResult(
+        model_name="BitNet 1.58b",
+        param_count=count_params(bitnet_model),
+        model_size_mb=model_size_mb(bitnet_model, quantized=False),
+        model_size_quantized_mb=model_size_mb(bitnet_model, quantized=True),
+    )
+
+    train_and_evaluate(
+        bitnet_model, train_loader, test_loader,
+        bitnet_result,
+        epochs=args.epochs, lr=args.lr,
+        device=device, use_amp=use_amp,
+    )
+
+    del bitnet_model
+    if device.type == 'cuda':
+        torch.cuda.empty_cache()
+
+    # =========================================================================
+    #  Report
+    # =========================================================================
+    print_report(fp16_result, bitnet_result)
+    save_json(fp16_result, bitnet_result, path=args.output)
+
+
+if __name__ == "__main__":
+    main()
