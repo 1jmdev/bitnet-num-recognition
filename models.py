@@ -5,16 +5,42 @@ models.py — Standard FP16 vs packed ternary BitNet models for MNIST benchmark.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.cpp_extension import load
 
 
 TERNARY_ZERO_CODE = 0
 TERNARY_POS_CODE = 1
 TERNARY_NEG_CODE = 2
 TERNARY_VALUES = torch.tensor([0.0, 1.0, -1.0], dtype=torch.float32)
+_BITNET_CUDA_EXTENSION = None
+
+
+def _load_bitnet_cuda_extension() -> Optional[object]:
+    global _BITNET_CUDA_EXTENSION
+    if _BITNET_CUDA_EXTENSION is not None:
+        return _BITNET_CUDA_EXTENSION
+    if not torch.cuda.is_available():
+        return None
+
+    source_dir = Path(__file__).resolve().parent
+    try:
+        _BITNET_CUDA_EXTENSION = load(
+            name="bitnet_cuda_ext",
+            sources=[
+                str(source_dir / "bitnet_cuda.cpp"),
+                str(source_dir / "bitnet_cuda_kernel.cu"),
+            ],
+            verbose=False,
+        )
+    except (OSError, RuntimeError):
+        _BITNET_CUDA_EXTENSION = None
+    return _BITNET_CUDA_EXTENSION
 
 
 def _ternary_quantize(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -143,13 +169,33 @@ class BitLinearInference(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_int, x_scale = _quantize_activation_int8(x)
-        weight = _unpack_ternary_matrix(self.packed_weight, self.in_features, x.dtype)
+        quantized_input = x_int.to(dtype=torch.float32) * x_scale.to(
+            dtype=torch.float32
+        )
+        extension = _load_bitnet_cuda_extension()
+        if (
+            extension is not None
+            and quantized_input.is_cuda
+            and self.packed_weight.is_cuda
+        ):
+            output = extension.bitnet_linear(
+                quantized_input,
+                self.packed_weight,
+                self.weight_scale,
+                self.bias,
+                self.in_features,
+            )
+            return output.to(dtype=x.dtype)
+
+        weight = _unpack_ternary_matrix(
+            self.packed_weight, self.in_features, quantized_input.dtype
+        )
         out = F.linear(
-            x_int.to(dtype=x.dtype) * x_scale,
-            weight * self.weight_scale.to(x.dtype),
+            quantized_input,
+            weight * self.weight_scale.to(dtype=quantized_input.dtype),
             self.bias,
         )
-        return out
+        return out.to(dtype=x.dtype)
 
 
 class _MNISTBackbone(nn.Module):
