@@ -16,6 +16,9 @@ The image can be:
 
 import argparse
 import sys
+import time
+from typing import Any, cast
+
 import torch
 import torch.nn.functional as F
 from torchvision import transforms
@@ -26,11 +29,13 @@ from models import build_fp16_model, load_bitnet_quantized
 
 LABELS = [str(i) for i in range(10)]
 
-TRANSFORM = transforms.Compose([
-    transforms.Resize((28, 28)),
-    transforms.ToTensor(),
-    transforms.Normalize((0.5,), (0.5,)),
-])
+TRANSFORM = transforms.Compose(
+    [
+        transforms.Resize((28, 28)),
+        transforms.ToTensor(),
+        transforms.Normalize((0.5,), (0.5,)),
+    ]
+)
 
 
 def load_model(path: str, device: torch.device):
@@ -39,7 +44,7 @@ def load_model(path: str, device: torch.device):
 
     if isinstance(checkpoint, dict) and checkpoint.get("type") == "bitnet_quantized":
         print(f"  Detected: BitNet 1.58-bit quantized checkpoint")
-        model = load_bitnet_quantized(path, device=device)
+        model = load_bitnet_quantized(path, device=str(device))
         model_type = "BitNet 1.58b"
     else:
         print(f"  Detected: FP16 (standard state_dict) checkpoint")
@@ -60,29 +65,58 @@ def load_image(path: str) -> torch.Tensor:
     img = Image.open(path)
 
     # Convert to grayscale
-    img = img.convert("L")
+    grayscale_img = img.convert("L")
 
     # MNIST digits are white-on-black. If this image is black-on-white
     # (typical for photos of handwritten digits), invert it.
-    mean_pixel = sum(img.getdata()) / (img.width * img.height)
+    histogram = grayscale_img.histogram()
+    mean_pixel = sum(value * count for value, count in enumerate(histogram)) / (
+        grayscale_img.width * grayscale_img.height
+    )
     if mean_pixel > 127:
-        img = ImageOps.invert(img)
+        grayscale_img = ImageOps.invert(grayscale_img)
 
-    tensor = TRANSFORM(img)          # [1, 28, 28]
-    return tensor.unsqueeze(0)       # [1, 1, 28, 28]
+    tensor = cast(torch.Tensor, TRANSFORM(grayscale_img))  # [1, 28, 28]
+    return tensor.unsqueeze(0)  # [1, 1, 28, 28]
 
 
-def predict(model, tensor: torch.Tensor, device: torch.device):
+def predict(model: Any, tensor: torch.Tensor, device: torch.device):
     tensor = tensor.to(device)
     with torch.no_grad():
-        logits = model(tensor)                       # [1, 10]
-        probs  = F.softmax(logits, dim=-1)[0]        # [10]
-        top5   = probs.topk(5)
+        logits = model(tensor)  # [1, 10]
+        probs = F.softmax(logits, dim=-1)[0]  # [10]
+        top5 = probs.topk(5)
 
     predicted = top5.indices[0].item()
     confidence = top5.values[0].item() * 100
 
     return predicted, confidence, top5
+
+
+def current_memory_mb(device: torch.device) -> float:
+    if device.type == "cuda":
+        return torch.cuda.memory_allocated(device) / 1e6
+    return 0.0
+
+
+def warmup_and_measure(model: Any, tensor: torch.Tensor, device: torch.device):
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.synchronize(device)
+
+    started_at = time.perf_counter()
+    predicted, confidence, top5 = predict(model, tensor, device)
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+    elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+    memory_mb = current_memory_mb(device)
+    peak_memory_mb = (
+        torch.cuda.max_memory_allocated(device) / 1e6 if device.type == "cuda" else 0.0
+    )
+
+    return predicted, confidence, top5, elapsed_ms, memory_mb, peak_memory_mb
 
 
 def print_result(predicted, confidence, top5, model_type, image_path):
@@ -91,15 +125,31 @@ def print_result(predicted, confidence, top5, model_type, image_path):
     print(f"│  Model    : {model_type:<34}│")
     print(f"│  Image    : {str(image_path)[-29:]:<34}│")
     print("├───────────────────────────────────────────────┤")
-    print(f"│  Prediction : \033[1m\033[92m{predicted}\033[0m  ({confidence:.1f}% confidence)           │")
+    print(
+        f"│  Prediction : \033[1m\033[92m{predicted}\033[0m  ({confidence:.1f}% confidence)           │"
+    )
     print("├───────────────────────────────────────────────┤")
     print("│  Top-5 probabilities:                         │")
     for i in range(5):
         digit = top5.indices[i].item()
-        prob  = top5.values[i].item() * 100
-        bar   = "█" * int(prob / 5) + "░" * (20 - int(prob / 5))
+        prob = top5.values[i].item() * 100
+        bar = "█" * int(prob / 5) + "░" * (20 - int(prob / 5))
         print(f"│    {digit}  {bar}  {prob:5.1f}%            │")
     print("└───────────────────────────────────────────────┘")
+    print()
+
+
+def print_runtime_stats(
+    load_memory_mb: float,
+    warmup_ms: float,
+    infer_memory_mb: float,
+    peak_memory_mb: float,
+):
+    print("  Runtime:")
+    print(f"    Model memory : {load_memory_mb:.1f} MB")
+    print(f"    Warmup time  : {warmup_ms:.2f} ms")
+    print(f"    Infer memory : {infer_memory_mb:.1f} MB")
+    print(f"    Peak memory  : {peak_memory_mb:.1f} MB")
     print()
 
 
@@ -107,15 +157,19 @@ def parse_args():
     p = argparse.ArgumentParser(description="MNIST digit inference — FP16 or BitNet")
     p.add_argument("--model", required=True, help="path to saved model checkpoint")
     p.add_argument("--image", required=True, help="path to input image (PNG/JPG)")
-    p.add_argument("--cpu",  action="store_true", help="force CPU")
+    p.add_argument("--cpu", action="store_true", help="force CPU")
     return p.parse_args()
 
 
 def main():
     args = parse_args()
 
-    device = torch.device("cpu") if args.cpu else (
-        torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    device = (
+        torch.device("cpu")
+        if args.cpu
+        else (
+            torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        )
     )
 
     print()
@@ -130,6 +184,8 @@ def main():
         print(f"\n  ✗ Model file not found: {args.model}")
         sys.exit(1)
 
+    load_memory_mb = current_memory_mb(device)
+
     # Load image
     try:
         tensor = load_image(args.image)
@@ -143,7 +199,10 @@ def main():
     print(f"  Image  : {args.image}  →  28×28 grayscale")
 
     # Predict
-    predicted, confidence, top5 = predict(model, tensor, device)
+    predicted, confidence, top5, warmup_ms, infer_memory_mb, peak_memory_mb = (
+        warmup_and_measure(model, tensor, device)
+    )
+    print_runtime_stats(load_memory_mb, warmup_ms, infer_memory_mb, peak_memory_mb)
     print_result(predicted, confidence, top5, model_type, args.image)
 
 
