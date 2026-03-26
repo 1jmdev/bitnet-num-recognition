@@ -1,105 +1,173 @@
 """
-models.py — Standard FP16 vs 1.58-bit BitNet models for MNIST benchmark.
-
-1.58-bit BitNet technique (from "BitNet b1.58" paper, Ma et al. 2024):
-  - Weights are constrained to {-1, 0, +1} (ternary), giving log2(3) ≈ 1.58 bits per weight
-  - During training: full-precision latent weights are kept for gradient updates
-  - Forward pass: weights are quantized on-the-fly via absmean quantization
-    w_quant = round(w / (mean(|w|) + eps)).clamp(-1, 1)
-  - Activations are quantized to int8 using absmax per-token scaling
-  - This allows highly efficient INT8 matmul at inference time
-  - No learned scale per weight group — single global scale per layer (very cheap)
+models.py — Standard FP16 vs packed ternary BitNet models for MNIST benchmark.
 """
+
+from __future__ import annotations
+
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
-# ---------------------------------------------------------------------------
-# BitNet primitives
-# ---------------------------------------------------------------------------
+TERNARY_ZERO_CODE = 0
+TERNARY_POS_CODE = 1
+TERNARY_NEG_CODE = 2
+TERNARY_VALUES = torch.tensor([0.0, 1.0, -1.0], dtype=torch.float32)
 
-class BitLinear(nn.Linear):
-    """
-    Drop-in replacement for nn.Linear implementing 1.58-bit BitNet quantization.
 
-    Training:   full-precision latent weights stored in self.weight (fp32/fp16)
-    Forward:    weights ternarized via absmean scaling → {-1, 0, +1}
-                activations quantized to int8 via absmax per-token normalization
-    Inference:  same forward path; for a production deployment you would pack the
-                ternary weights into 2-bit integers, but for VRAM/speed benchmarking
-                the quantize-on-the-fly approach already shows the real gains.
-    """
+def _ternary_quantize(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    scale = weight.abs().mean() + 1e-8
+    quantized = (weight / scale).round().clamp(-1, 1)
+    return quantized, scale
 
-    def __init__(self, in_features, out_features, bias=True):
-        super().__init__(in_features, out_features, bias=bias)
 
-    # -- weight quantization --------------------------------------------------
+def _pack_ternary_row(row_codes: torch.Tensor) -> torch.Tensor:
+    length = row_codes.numel()
+    padded = ((length + 3) // 4) * 4
+    if padded != length:
+        pad = torch.zeros(padded - length, dtype=torch.uint8, device=row_codes.device)
+        row_codes = torch.cat((row_codes, pad), dim=0)
+
+    packed = row_codes[0::4].clone()
+    packed |= row_codes[1::4] << 2
+    packed |= row_codes[2::4] << 4
+    packed |= row_codes[3::4] << 6
+    return packed.contiguous()
+
+
+def _pack_ternary_matrix(ternary_weight: torch.Tensor) -> torch.Tensor:
+    codes = torch.zeros_like(ternary_weight, dtype=torch.uint8)
+    codes = torch.where(
+        ternary_weight > 0, torch.full_like(codes, TERNARY_POS_CODE), codes
+    )
+    codes = torch.where(
+        ternary_weight < 0, torch.full_like(codes, TERNARY_NEG_CODE), codes
+    )
+    packed_rows = [_pack_ternary_row(row) for row in codes]
+    return torch.stack(packed_rows, dim=0)
+
+
+def _unpack_ternary_matrix(
+    packed: torch.Tensor, in_features: int, dtype: torch.dtype
+) -> torch.Tensor:
+    device = packed.device
+    values = TERNARY_VALUES.to(device=device, dtype=dtype)
+    shifts = torch.tensor([0, 2, 4, 6], device=device, dtype=torch.uint8)
+    expanded = ((packed.unsqueeze(-1) >> shifts) & 0x3).reshape(packed.size(0), -1)
+    expanded = expanded[:, :in_features].long()
+    return values[expanded]
+
+
+def _quantize_activation_int8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    qmax = 127.0
+    scale = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / qmax
+    x_int = torch.clamp(torch.round(x / scale), min=-127, max=127).to(torch.int8)
+    return x_int, scale
+
+
+@dataclass
+class PackedTernaryWeight:
+    packed: torch.Tensor
+    scale: torch.Tensor
+    in_features: int
+    out_features: int
+
+    @classmethod
+    def from_float(cls, weight: torch.Tensor) -> "PackedTernaryWeight":
+        ternary, scale = _ternary_quantize(weight.detach().float())
+        packed = _pack_ternary_matrix(ternary)
+        return cls(
+            packed=packed,
+            scale=scale.detach().float().reshape(1),
+            in_features=weight.shape[1],
+            out_features=weight.shape[0],
+        )
+
+
+class BitLinearTrain(nn.Module):
+    def __init__(self, in_features: int, out_features: int, bias: bool = True):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.weight = nn.Parameter(torch.empty(out_features, in_features))
+        if bias:
+            self.bias = nn.Parameter(torch.empty(out_features))
+        else:
+            self.register_parameter("bias", None)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.kaiming_uniform_(self.weight, a=5**0.5)
+        if self.bias is not None:
+            fan_in, _ = nn.init._calculate_fan_in_and_fan_out(self.weight)
+            bound = fan_in**-0.5 if fan_in > 0 else 0.0
+            nn.init.uniform_(self.bias, -bound, bound)
+
     @staticmethod
-    def _quantize_weights(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Absmean ternary quantization → {-1, 0, +1}.
-        STE: forward uses rounded/clamped values, backward passes gradient straight through.
-        """
-        scale = w.abs().mean() + 1e-8
-        w_scaled = w / scale
-        # STE via detach trick: w_q has ternary values in forward,
-        # but gradient sees identity (w_scaled) in backward.
-        w_q = w_scaled + (w_scaled.round().clamp(-1, 1) - w_scaled).detach()
-        return w_q, scale
-
-    # -- activation quantization ----------------------------------------------
-    @staticmethod
-    def _quantize_activations(x: torch.Tensor, bits: int = 8) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Absmax per-token quantization to int8 range.
-        STE: gradients flow through unmodified.
-        """
-        q_max = 2 ** (bits - 1) - 1            # 127
+    def _quantize_activations(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        q_max = 127
         scale = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / q_max
         x_norm = x / scale
-        # STE: quantized value in forward, straight-through in backward
         x_q = x_norm + (x_norm.round().clamp(-q_max, q_max) - x_norm).detach()
         return x_q, scale
 
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        w_scale = self.weight.abs().mean() + 1e-8
+        w_scaled = self.weight / w_scale
+        w_q = w_scaled + (w_scaled.round().clamp(-1, 1) - w_scaled).detach()
+        x_q, x_scale = self._quantize_activations(input)
+        return F.linear(x_q * x_scale, w_q * w_scale, self.bias)
+
+
+class BitLinearInference(nn.Module):
+    def __init__(self, in_features: int, out_features: int, bias: bool = True):
+        super().__init__()
+        packed_cols = (in_features + 3) // 4
+        self.in_features = in_features
+        self.out_features = out_features
+        self.register_buffer(
+            "packed_weight",
+            torch.zeros(out_features, packed_cols, dtype=torch.uint8),
+        )
+        self.register_buffer("weight_scale", torch.ones(1, dtype=torch.float32))
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(out_features, dtype=torch.float32))
+        else:
+            self.register_parameter("bias", None)
+
+    def load_packed_weight(self, packed_weight: PackedTernaryWeight) -> None:
+        self.packed_weight = packed_weight.packed.contiguous()
+        self.weight_scale = packed_weight.scale.contiguous()
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w_q, w_scale = self._quantize_weights(self.weight)
-        x_q, x_scale = self._quantize_activations(x)
-        # Dequantize: multiply scales back before linear
-        out = F.linear(x_q * x_scale, w_q * w_scale, self.bias)
+        x_int, x_scale = _quantize_activation_int8(x)
+        weight = _unpack_ternary_matrix(self.packed_weight, self.in_features, x.dtype)
+        out = F.linear(
+            x_int.to(dtype=x.dtype) * x_scale,
+            weight * self.weight_scale.to(x.dtype),
+            self.bias,
+        )
         return out
 
 
-# ---------------------------------------------------------------------------
-# Shared backbone architecture
-# ---------------------------------------------------------------------------
-
 class _MNISTBackbone(nn.Module):
-    """
-    A moderately sized MLP so that VRAM and quantization differences are clearly visible.
-    Both models use the same depth/width — only the linear layer type differs.
-    """
-
     def __init__(self, linear_cls):
         super().__init__()
         self.net = nn.Sequential(
             linear_cls(28 * 28, 1024),
-            nn.LayerNorm(1024),          # BitNet paper uses LayerNorm (no RMSNorm dep needed)
+            nn.LayerNorm(1024),
             nn.GELU(),
-
             linear_cls(1024, 1024),
             nn.LayerNorm(1024),
             nn.GELU(),
-
             linear_cls(1024, 1024),
             nn.LayerNorm(1024),
             nn.GELU(),
-
             linear_cls(1024, 512),
             nn.LayerNorm(512),
             nn.GELU(),
-
             linear_cls(512, 10),
         )
 
@@ -107,18 +175,16 @@ class _MNISTBackbone(nn.Module):
         return self.net(x.view(x.size(0), -1))
 
 
-# ---------------------------------------------------------------------------
-# Public model constructors
-# ---------------------------------------------------------------------------
-
 def build_fp16_model() -> nn.Module:
-    """Standard model; trained and run in FP16 (autocast)."""
     return _MNISTBackbone(nn.Linear)
 
 
 def build_bitnet_model() -> nn.Module:
-    """1.58-bit BitNet model; latent weights in FP16, forward in ternary+int8."""
-    return _MNISTBackbone(BitLinear)
+    return _MNISTBackbone(BitLinearTrain)
+
+
+def build_bitnet_inference_model() -> nn.Module:
+    return _MNISTBackbone(BitLinearInference)
 
 
 def count_params(model: nn.Module) -> int:
@@ -126,72 +192,68 @@ def count_params(model: nn.Module) -> int:
 
 
 def model_size_mb(model: nn.Module, quantized: bool = False) -> float:
-    """
-    Estimate model size.
-    - FP16:    2 bytes per parameter
-    - BitNet:  1.58 bits per weight ≈ 0.1975 bytes per weight
-               (biases + norms kept at fp16)
-    """
-    total = 0
+    total = 0.0
     for name, p in model.named_parameters():
         n = p.numel()
-        if quantized and 'net' in name and 'weight' in name and 'norm' not in name.lower():
-            # ternary weights packed at ~2 bits (we use 1.58 theoretical)
+        if (
+            quantized
+            and "net" in name
+            and "weight" in name
+            and "norm" not in name.lower()
+        ):
             total += n * 1.58 / 8
         else:
-            total += n * 2  # fp16
+            total += n * 2
+    for _, buffer in model.named_buffers():
+        if quantized:
+            total += buffer.numel() * buffer.element_size()
     return total / 1e6
 
 
-def save_bitnet_quantized(model, path: str):
-    """
-    Save a BitNet model in its quantized form:
-      - Each BitLinear weight stored as int8 {-1,0,+1} + float32 scale
-      - Biases and LayerNorm params stay float32
-    No latent FP32 weights are stored — this is the actual deployed size.
-    """
-    import torch
-    checkpoint = {"type": "bitnet_quantized", "layers": {}}
+def save_bitnet_quantized(model: nn.Module, path: str):
+    checkpoint = {"type": "bitnet_quantized", "layers": {}, "other_state": {}}
     bitlinear_prefixes = set()
     for name, module in model.named_modules():
-        if isinstance(module, BitLinear):
+        if isinstance(module, BitLinearTrain):
             bitlinear_prefixes.add(name)
-            w = module.weight.data.float()
-            scale = w.abs().mean() + 1e-8
-            w_q = (w / scale).round().clamp(-1, 1).to(torch.int8)
+            packed = PackedTernaryWeight.from_float(module.weight.data)
             checkpoint["layers"][name] = {
-                "weight_int8": w_q,
-                "weight_scale": scale,
-                "bias": module.bias.data.clone() if module.bias is not None else None,
+                "weight_packed": packed.packed.cpu(),
+                "weight_scale": packed.scale.cpu(),
+                "bias": module.bias.detach().cpu() if module.bias is not None else None,
                 "in_features": module.in_features,
                 "out_features": module.out_features,
             }
-    # Save LayerNorm and other non-BitLinear params
-    other_state = {}
-    for k, v in model.state_dict().items():
+    for key, value in model.state_dict().items():
         is_bitlinear = any(
-            k == f"{prefix}.weight" or k == f"{prefix}.bias"
+            key == f"{prefix}.weight" or key == f"{prefix}.bias"
             for prefix in bitlinear_prefixes
         )
         if not is_bitlinear:
-            other_state[k] = v
-    checkpoint["other_state"] = other_state
+            checkpoint["other_state"][key] = value.cpu()
     torch.save(checkpoint, path)
     print(f"  BitNet quantized checkpoint saved → {path}")
 
 
-def load_bitnet_quantized(path: str, device="cpu"):
-    """Load a quantized BitNet checkpoint for inference."""
-    import torch
+def load_bitnet_quantized(path: str, device: str = "cpu") -> nn.Module:
     checkpoint = torch.load(path, map_location=device, weights_only=False)
-    assert checkpoint["type"] == "bitnet_quantized", "Not a BitNet quantized checkpoint"
-    model = build_bitnet_model().to(device)
+    if checkpoint["type"] != "bitnet_quantized":
+        raise ValueError("Not a BitNet quantized checkpoint")
+
+    model = build_bitnet_inference_model().to(device)
     for name, module in model.named_modules():
-        if isinstance(module, BitLinear) and name in checkpoint["layers"]:
-            d = checkpoint["layers"][name]
-            w = d["weight_int8"].float().to(device) * d["weight_scale"].to(device)
-            module.weight = torch.nn.Parameter(w)
-            if d["bias"] is not None:
-                module.bias = torch.nn.Parameter(d["bias"].to(device))
+        if isinstance(module, BitLinearInference) and name in checkpoint["layers"]:
+            layer = checkpoint["layers"][name]
+            packed_weight = PackedTernaryWeight(
+                packed=layer["weight_packed"].to(device),
+                scale=layer["weight_scale"].to(device),
+                in_features=layer["in_features"],
+                out_features=layer["out_features"],
+            )
+            module.load_packed_weight(packed_weight)
+            if layer["bias"] is not None and module.bias is not None:
+                module.bias.data.copy_(
+                    layer["bias"].to(device=device, dtype=module.bias.dtype)
+                )
     model.load_state_dict(checkpoint["other_state"], strict=False)
     return model
