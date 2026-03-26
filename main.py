@@ -16,10 +16,17 @@ from dataset import get_dataloaders
 from models import (
     build_bitnet_model,
     build_fp16_model,
+    choose_bitnet_config_for_param_ratio,
+    choose_bitnet_config_for_size,
+    config_param_count,
     count_params,
+    default_model_config,
     load_bitnet_quantized,
+    load_fp16_checkpoint,
     model_size_mb,
     save_bitnet_quantized,
+    save_fp16_checkpoint,
+    scale_model_config,
 )
 from trainer import BenchmarkResult, benchmark_exported_model, train_and_evaluate
 from report import print_report, save_json
@@ -40,6 +47,18 @@ def parse_args():
         type=str,
         default="checkpoints",
         help="directory to save trained models",
+    )
+    p.add_argument(
+        "--bitnet-width-multiplier",
+        type=float,
+        default=0.0,
+        help="override BitNet width multiplier; 0 uses automatic size matching",
+    )
+    p.add_argument(
+        "--bitnet-match",
+        choices=("speed", "size"),
+        default="speed",
+        help="auto-scaling target for BitNet when width multiplier is not set",
     )
     return p.parse_args()
 
@@ -82,6 +101,28 @@ def main():
     print(f"  Train batches: {len(train_loader)}   Test batches: {len(test_loader)}")
     print()
 
+    fp16_config = default_model_config()
+    fp16_model = build_fp16_model(fp16_config)
+    fp16_dense_size_mb = model_size_mb(fp16_model, quantized=False)
+    fp16_param_count = config_param_count(fp16_config)
+    if args.bitnet_width_multiplier > 0:
+        bitnet_config = scale_model_config(fp16_config, args.bitnet_width_multiplier)
+        bitnet_scaling_note = f"manual {args.bitnet_width_multiplier:.2f}x width"
+    elif args.bitnet_match == "size":
+        bitnet_config = choose_bitnet_config_for_size(fp16_dense_size_mb, fp16_config)
+        bitnet_scaling_note = "auto size-matched to FP16 checkpoint"
+    else:
+        bitnet_config = choose_bitnet_config_for_param_ratio(
+            fp16_config, max_param_ratio=2.0
+        )
+        bitnet_scaling_note = "auto speed-balanced (<=2.0x FP16 params)"
+
+    print(f"  FP16 shape  : {list(fp16_config.hidden_dims)}")
+    print(f"  BitNet shape: {list(bitnet_config.hidden_dims)}  ({bitnet_scaling_note})")
+    print(f"  FP16 params : {fp16_param_count:,}")
+    print(f"  BitNet params: {config_param_count(bitnet_config):,}")
+    print()
+
     # =========================================================================
     #  FP16 model
     # =========================================================================
@@ -89,7 +130,6 @@ def main():
     print("  [1/2]  Training FP16 model …")
     print("━" * 72)
 
-    fp16_model = build_fp16_model()
     # Weights stay in FP32; AMP autocast handles FP16 compute automatically.
     # Manually casting to .half() breaks GradScaler ("cannot unscale FP16 grads").
 
@@ -114,7 +154,7 @@ def main():
     # Save FP16 model
     os.makedirs(args.save_dir, exist_ok=True)
     fp16_path = os.path.join(args.save_dir, "fp16_model.pt")
-    torch.save(fp16_model.state_dict(), fp16_path)
+    save_fp16_checkpoint(fp16_model, fp16_path)
     fp16_checkpoint_mb = os.path.getsize(fp16_path) / 1e6
     fp16_result.model_size_mb = fp16_checkpoint_mb
     fp16_result.model_size_quantized_mb = fp16_checkpoint_mb
@@ -133,7 +173,7 @@ def main():
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    bitnet_model = build_bitnet_model()
+    bitnet_model = build_bitnet_model(bitnet_config)
     # Latent weights stay FP32; AMP handles FP16 compute. GradScaler requires FP32 params.
 
     bitnet_result = BenchmarkResult(
@@ -164,10 +204,7 @@ def main():
     print("  Benchmarking exported inference checkpoints …")
     print("━" * 72)
 
-    fp16_export_model = build_fp16_model()
-    fp16_export_model.load_state_dict(
-        torch.load(fp16_path, map_location="cpu", weights_only=False)
-    )
+    fp16_export_model = load_fp16_checkpoint(fp16_path, device="cpu")
     (
         fp16_result.export_test_accuracy,
         fp16_result.export_test_loss,

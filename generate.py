@@ -25,7 +25,7 @@ import torch.nn.functional as F
 from torchvision import transforms
 from PIL import Image, ImageOps
 
-from models import build_fp16_model, has_packed_bitnet_cuda, load_bitnet_quantized
+from models import has_packed_bitnet_cuda, load_bitnet_quantized, load_fp16_checkpoint
 
 
 LABELS = [str(i) for i in range(10)]
@@ -49,9 +49,7 @@ def load_model(path: str, device: torch.device):
         model_type = "BitNet 1.58b"
     else:
         print(f"  Detected: FP16 (standard state_dict) checkpoint")
-        model = build_fp16_model()
-        model.load_state_dict(checkpoint)
-        model = model.to(device)
+        model = load_fp16_checkpoint(path, device=str(device))
         model_type = "FP16"
 
     model.eval()

@@ -4,7 +4,7 @@ models.py — Standard FP16 vs packed ternary BitNet models for MNIST benchmark.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -19,6 +19,50 @@ TERNARY_POS_CODE = 1
 TERNARY_NEG_CODE = 2
 TERNARY_VALUES = torch.tensor([0.0, 1.0, -1.0], dtype=torch.float32)
 _BITNET_CUDA_EXTENSION = None
+DEFAULT_HIDDEN_DIMS = (1024, 1024, 1024, 512)
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    input_dim: int
+    hidden_dims: tuple[int, ...]
+    output_dim: int
+
+
+def default_model_config() -> ModelConfig:
+    return ModelConfig(
+        input_dim=28 * 28, hidden_dims=DEFAULT_HIDDEN_DIMS, output_dim=10
+    )
+
+
+def _round_hidden_dim(value: float) -> int:
+    return max(32, int(round(value / 32.0) * 32))
+
+
+def scale_model_config(config: ModelConfig, width_multiplier: float) -> ModelConfig:
+    scaled_hidden_dims = tuple(
+        _round_hidden_dim(hidden_dim * width_multiplier)
+        for hidden_dim in config.hidden_dims
+    )
+    return ModelConfig(
+        input_dim=config.input_dim,
+        hidden_dims=scaled_hidden_dims,
+        output_dim=config.output_dim,
+    )
+
+
+def model_config_to_dict(config: ModelConfig) -> dict[str, Any]:
+    data = asdict(config)
+    data["hidden_dims"] = list(config.hidden_dims)
+    return data
+
+
+def model_config_from_dict(data: dict[str, Any]) -> ModelConfig:
+    return ModelConfig(
+        input_dim=int(data["input_dim"]),
+        hidden_dims=tuple(int(value) for value in data["hidden_dims"]),
+        output_dim=int(data["output_dim"]),
+    )
 
 
 def _load_bitnet_cuda_extension() -> Optional[Any]:
@@ -200,38 +244,37 @@ class BitLinearInference(nn.Module):
 
 
 class _MNISTBackbone(nn.Module):
-    def __init__(self, linear_cls):
+    def __init__(self, linear_cls, config: ModelConfig):
         super().__init__()
-        self.net = nn.Sequential(
-            linear_cls(28 * 28, 1024),
-            nn.LayerNorm(1024),
-            nn.GELU(),
-            linear_cls(1024, 1024),
-            nn.LayerNorm(1024),
-            nn.GELU(),
-            linear_cls(1024, 1024),
-            nn.LayerNorm(1024),
-            nn.GELU(),
-            linear_cls(1024, 512),
-            nn.LayerNorm(512),
-            nn.GELU(),
-            linear_cls(512, 10),
-        )
+        self.config = config
+        layers: list[nn.Module] = []
+        in_features = config.input_dim
+        for hidden_dim in config.hidden_dims:
+            layers.extend(
+                [
+                    linear_cls(in_features, hidden_dim),
+                    nn.LayerNorm(hidden_dim),
+                    nn.GELU(),
+                ]
+            )
+            in_features = hidden_dim
+        layers.append(linear_cls(in_features, config.output_dim))
+        self.net = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x.view(x.size(0), -1))
 
 
-def build_fp16_model() -> nn.Module:
-    return _MNISTBackbone(nn.Linear)
+def build_fp16_model(config: Optional[ModelConfig] = None) -> nn.Module:
+    return _MNISTBackbone(nn.Linear, config or default_model_config())
 
 
-def build_bitnet_model() -> nn.Module:
-    return _MNISTBackbone(BitLinearTrain)
+def build_bitnet_model(config: Optional[ModelConfig] = None) -> nn.Module:
+    return _MNISTBackbone(BitLinearTrain, config or default_model_config())
 
 
-def build_bitnet_inference_model() -> nn.Module:
-    return _MNISTBackbone(BitLinearInference)
+def build_bitnet_inference_model(config: Optional[ModelConfig] = None) -> nn.Module:
+    return _MNISTBackbone(BitLinearInference, config or default_model_config())
 
 
 def count_params(model: nn.Module) -> int:
@@ -250,15 +293,97 @@ def model_size_mb(model: nn.Module, quantized: bool = False) -> float:
         ):
             total += n * 1.58 / 8
         else:
-            total += n * 2
+            total += n * p.element_size()
     for _, buffer in model.named_buffers():
-        if quantized:
-            total += buffer.numel() * buffer.element_size()
+        total += buffer.numel() * buffer.element_size()
     return total / 1e6
 
 
+def config_param_count(config: ModelConfig) -> int:
+    layer_dims = (config.input_dim, *config.hidden_dims, config.output_dim)
+    total = 0
+    for in_features, out_features in zip(layer_dims, layer_dims[1:]):
+        total += in_features * out_features
+        total += out_features
+        if out_features != config.output_dim:
+            total += out_features * 2
+    return total
+
+
+def exported_bitnet_size_mb(model: nn.Module) -> float:
+    total = 0.0
+    for module in model.modules():
+        if isinstance(module, BitLinearTrain):
+            total += (module.weight.numel() + 3) // 4
+            total += 4
+            if module.bias is not None:
+                total += module.bias.numel() * module.bias.element_size()
+        elif isinstance(module, nn.LayerNorm):
+            if module.weight is not None:
+                total += module.weight.numel() * module.weight.element_size()
+            if module.bias is not None:
+                total += module.bias.numel() * module.bias.element_size()
+    return total / 1e6
+
+
+def choose_bitnet_config_for_size(
+    target_size_mb: float,
+    base_config: Optional[ModelConfig] = None,
+    max_width_multiplier: float = 8.0,
+) -> ModelConfig:
+    config = base_config or default_model_config()
+    best_config = config
+    best_size = exported_bitnet_size_mb(build_bitnet_model(config))
+
+    low = 1.0
+    high = max_width_multiplier
+    for _ in range(18):
+        width_multiplier = (low + high) / 2.0
+        candidate = scale_model_config(config, width_multiplier)
+        candidate_size = exported_bitnet_size_mb(build_bitnet_model(candidate))
+        if candidate_size <= target_size_mb:
+            best_config = candidate
+            best_size = candidate_size
+            low = width_multiplier
+        else:
+            high = width_multiplier
+
+    if best_size > target_size_mb:
+        return config
+    return best_config
+
+
+def choose_bitnet_config_for_param_ratio(
+    base_config: Optional[ModelConfig] = None,
+    max_param_ratio: float = 2.0,
+) -> ModelConfig:
+    config = base_config or default_model_config()
+    target_params = config_param_count(config) * max_param_ratio
+    best_config = config
+
+    low = 1.0
+    high = 8.0
+    for _ in range(18):
+        width_multiplier = (low + high) / 2.0
+        candidate = scale_model_config(config, width_multiplier)
+        candidate_params = config_param_count(candidate)
+        if candidate_params <= target_params:
+            best_config = candidate
+            low = width_multiplier
+        else:
+            high = width_multiplier
+
+    return best_config
+
+
 def save_bitnet_quantized(model: nn.Module, path: str):
-    checkpoint = {"type": "bitnet_quantized", "layers": {}, "other_state": {}}
+    config = getattr(model, "config", default_model_config())
+    checkpoint = {
+        "type": "bitnet_quantized",
+        "config": model_config_to_dict(config),
+        "layers": {},
+        "other_state": {},
+    }
     bitlinear_prefixes = set()
     for name, module in model.named_modules():
         if isinstance(module, BitLinearTrain):
@@ -282,12 +407,39 @@ def save_bitnet_quantized(model: nn.Module, path: str):
     print(f"  BitNet quantized checkpoint saved → {path}")
 
 
+def save_fp16_checkpoint(model: nn.Module, path: str) -> None:
+    config = getattr(model, "config", default_model_config())
+    checkpoint = {
+        "type": "fp16_state_dict",
+        "config": model_config_to_dict(config),
+        "state_dict": model.state_dict(),
+    }
+    torch.save(checkpoint, path)
+
+
+def load_fp16_checkpoint(path: str, device: str = "cpu") -> nn.Module:
+    checkpoint = torch.load(path, map_location=device, weights_only=False)
+    if isinstance(checkpoint, dict) and checkpoint.get("type") == "fp16_state_dict":
+        config = model_config_from_dict(checkpoint["config"])
+        state_dict = checkpoint["state_dict"]
+    else:
+        config = default_model_config()
+        state_dict = checkpoint
+
+    model = build_fp16_model(config).to(device)
+    model.load_state_dict(state_dict)
+    return model
+
+
 def load_bitnet_quantized(path: str, device: str = "cpu") -> nn.Module:
     checkpoint = torch.load(path, map_location=device, weights_only=False)
     if checkpoint["type"] != "bitnet_quantized":
         raise ValueError("Not a BitNet quantized checkpoint")
 
-    model = build_bitnet_inference_model().to(device)
+    config = model_config_from_dict(
+        checkpoint.get("config", model_config_to_dict(default_model_config()))
+    )
+    model = build_bitnet_inference_model(config).to(device)
     for name, module in model.named_modules():
         if isinstance(module, BitLinearInference) and name in checkpoint["layers"]:
             layer = checkpoint["layers"][name]
