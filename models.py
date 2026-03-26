@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
@@ -21,7 +21,7 @@ TERNARY_VALUES = torch.tensor([0.0, 1.0, -1.0], dtype=torch.float32)
 _BITNET_CUDA_EXTENSION = None
 
 
-def _load_bitnet_cuda_extension() -> Optional[object]:
+def _load_bitnet_cuda_extension() -> Optional[Any]:
     global _BITNET_CUDA_EXTENSION
     if _BITNET_CUDA_EXTENSION is not None:
         return _BITNET_CUDA_EXTENSION
@@ -41,6 +41,10 @@ def _load_bitnet_cuda_extension() -> Optional[object]:
     except (OSError, RuntimeError):
         _BITNET_CUDA_EXTENSION = None
     return _BITNET_CUDA_EXTENSION
+
+
+def has_packed_bitnet_cuda() -> bool:
+    return _load_bitnet_cuda_extension() is not None
 
 
 def _ternary_quantize(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -168,18 +172,11 @@ class BitLinearInference(nn.Module):
         self.weight_scale = packed_weight.scale.contiguous()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_int, x_scale = _quantize_activation_int8(x)
-        quantized_input = x_int.to(dtype=torch.float32) * x_scale.to(
-            dtype=torch.float32
-        )
+        flattened = x.view(x.size(0), -1)
         extension = _load_bitnet_cuda_extension()
-        if (
-            extension is not None
-            and quantized_input.is_cuda
-            and self.packed_weight.is_cuda
-        ):
+        if extension is not None and flattened.is_cuda and self.packed_weight.is_cuda:
             output = extension.bitnet_linear(
-                quantized_input,
+                flattened.to(dtype=torch.float32),
                 self.packed_weight,
                 self.weight_scale,
                 self.bias,
@@ -187,6 +184,10 @@ class BitLinearInference(nn.Module):
             )
             return output.to(dtype=x.dtype)
 
+        x_int, x_scale = _quantize_activation_int8(flattened)
+        quantized_input = x_int.to(dtype=torch.float32) * x_scale.to(
+            dtype=torch.float32
+        )
         weight = _unpack_ternary_matrix(
             self.packed_weight, self.in_features, quantized_input.dtype
         )

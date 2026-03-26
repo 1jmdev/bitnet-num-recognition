@@ -5,23 +5,28 @@ trainer.py — Training loop + evaluation with per-step VRAM and throughput trac
 import time
 import torch
 import torch.nn as nn
-from torch.amp import GradScaler, autocast
 from dataclasses import dataclass, field
 from typing import Optional
+
+from torch.amp.autocast_mode import autocast
+from torch.amp.grad_scaler import GradScaler
 
 
 # ---------------------------------------------------------------------------
 # VRAM helpers
 # ---------------------------------------------------------------------------
 
+
 def reset_vram_peak():
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
+
 
 def current_vram_mb() -> float:
     if torch.cuda.is_available():
         return torch.cuda.memory_allocated() / 1e6
     return 0.0
+
 
 def peak_vram_mb() -> float:
     if torch.cuda.is_available():
@@ -33,32 +38,39 @@ def peak_vram_mb() -> float:
 # Result container
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class BenchmarkResult:
     model_name: str
     # training
-    train_accuracy:       float = 0.0
-    train_loss:           float = 0.0
-    train_speed_imgs_s:   float = 0.0   # images/sec averaged over all epochs
-    train_vram_peak_mb:   float = 0.0   # peak VRAM during training
-    train_vram_idle_mb:   float = 0.0   # VRAM right after model loaded
+    train_accuracy: float = 0.0
+    train_loss: float = 0.0
+    train_speed_imgs_s: float = 0.0  # images/sec averaged over all epochs
+    train_vram_peak_mb: float = 0.0  # peak VRAM during training
+    train_vram_idle_mb: float = 0.0  # VRAM right after model loaded
     # inference
-    test_accuracy:        float = 0.0
-    test_loss:            float = 0.0
-    infer_speed_imgs_s:   float = 0.0
-    infer_vram_peak_mb:   float = 0.0
+    test_accuracy: float = 0.0
+    test_loss: float = 0.0
+    infer_speed_imgs_s: float = 0.0
+    infer_vram_peak_mb: float = 0.0
+    export_test_accuracy: float = 0.0
+    export_test_loss: float = 0.0
+    export_infer_speed_imgs_s: float = 0.0
+    export_infer_vram_idle_mb: float = 0.0
+    export_infer_vram_peak_mb: float = 0.0
     # model stats
-    param_count:          int   = 0
-    model_size_mb:        float = 0.0
+    param_count: int = 0
+    model_size_mb: float = 0.0
     model_size_quantized_mb: float = 0.0
-    epochs:               int   = 0
-    per_epoch_train_acc:  list  = field(default_factory=list)
-    per_epoch_test_acc:   list  = field(default_factory=list)
+    epochs: int = 0
+    per_epoch_train_acc: list = field(default_factory=list)
+    per_epoch_test_acc: list = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
 # Core trainer
 # ---------------------------------------------------------------------------
+
 
 def train_and_evaluate(
     model: nn.Module,
@@ -67,7 +79,7 @@ def train_and_evaluate(
     result: BenchmarkResult,
     epochs: int = 5,
     lr: float = 3e-4,
-    device: torch.device = torch.device('cpu'),
+    device: torch.device = torch.device("cpu"),
     use_amp: bool = True,
 ) -> BenchmarkResult:
 
@@ -84,7 +96,7 @@ def train_and_evaluate(
         epochs=epochs,
     )
     criterion = nn.CrossEntropyLoss()
-    scaler = GradScaler('cuda', enabled=use_amp and device.type == 'cuda')
+    scaler = GradScaler("cuda", enabled=use_amp and device.type == "cuda")
 
     reset_vram_peak()
 
@@ -102,11 +114,14 @@ def train_and_evaluate(
 
         t0 = time.perf_counter()
         for imgs, labels in train_loader:
-            imgs, labels = imgs.to(device, non_blocking=True), labels.to(device, non_blocking=True)
+            imgs, labels = (
+                imgs.to(device, non_blocking=True),
+                labels.to(device, non_blocking=True),
+            )
             optimizer.zero_grad(set_to_none=True)
 
-            _amp_enabled = use_amp and device.type == 'cuda'
-            with autocast('cuda', enabled=_amp_enabled):
+            _amp_enabled = use_amp and device.type == "cuda"
+            with autocast("cuda", enabled=_amp_enabled):
                 logits = model(imgs)
                 loss = criterion(logits, labels)
 
@@ -136,10 +151,12 @@ def train_and_evaluate(
         ep_test_acc, _, _ = _evaluate(model, test_loader, criterion, device, use_amp)
         result.per_epoch_test_acc.append(ep_test_acc)
 
-        print(f"  [{result.model_name}] Epoch {epoch}/{epochs}  "
-              f"train_acc={epoch_acc:.2f}%  test_acc={ep_test_acc:.2f}%  "
-              f"speed={epoch_samples/dt:.0f} img/s  "
-              f"peak_vram={peak_vram_mb():.1f} MB")
+        print(
+            f"  [{result.model_name}] Epoch {epoch}/{epochs}  "
+            f"train_acc={epoch_acc:.2f}%  test_acc={ep_test_acc:.2f}%  "
+            f"speed={epoch_samples / dt:.0f} img/s  "
+            f"peak_vram={peak_vram_mb():.1f} MB"
+        )
 
     result.train_vram_peak_mb = peak_vram_mb()
     result.train_speed_imgs_s = total_imgs / total_train_time
@@ -169,8 +186,11 @@ def _evaluate(model, loader, criterion, device, use_amp, timed=False):
 
     with torch.no_grad():
         for imgs, labels in loader:
-            imgs, labels = imgs.to(device, non_blocking=True), labels.to(device, non_blocking=True)
-            with autocast('cuda', enabled=use_amp and device.type == 'cuda'):
+            imgs, labels = (
+                imgs.to(device, non_blocking=True),
+                labels.to(device, non_blocking=True),
+            )
+            with autocast("cuda", enabled=use_amp and device.type == "cuda"):
                 logits = model(imgs)
                 loss = criterion(logits, labels)
             correct += (logits.argmax(1) == labels).sum().item()
@@ -182,3 +202,24 @@ def _evaluate(model, loader, criterion, device, use_amp, timed=False):
     avg_loss = total_loss / n
     speed = n / dt if timed else 0.0
     return acc, avg_loss, speed
+
+
+def benchmark_exported_model(
+    model: nn.Module,
+    loader,
+    device: torch.device,
+    use_amp: bool = True,
+) -> tuple[float, float, float, float, float]:
+    model = model.to(device)
+    criterion = nn.CrossEntropyLoss()
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+
+    idle_vram_mb = current_vram_mb()
+    accuracy, loss, speed = _evaluate(
+        model, loader, criterion, device, use_amp, timed=True
+    )
+    peak_vram = peak_vram_mb()
+    return accuracy, loss, speed, idle_vram_mb, peak_vram

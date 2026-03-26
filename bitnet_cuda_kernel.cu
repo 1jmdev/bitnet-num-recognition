@@ -36,6 +36,14 @@ __global__ void bitnet_linear_kernel(
 
     const float* input_row = input + row * in_features;
     const uint8_t* weight_row = packed_weight + col * packed_cols;
+
+    float absmax = 0.0f;
+    for (int feature_idx = 0; feature_idx < in_features; ++feature_idx) {
+        absmax = fmaxf(absmax, fabsf(input_row[feature_idx]));
+    }
+
+    const float qmax = 127.0f;
+    const float act_scale = fmaxf(absmax / qmax, 1e-8f);
     float acc = 0.0f;
 
     for (int packed_idx = 0; packed_idx < packed_cols; ++packed_idx) {
@@ -46,8 +54,10 @@ __global__ void bitnet_linear_kernel(
         for (int lane = 0; lane < 4; ++lane) {
             const int feature_idx = base_feature + lane;
             if (feature_idx < in_features) {
+                const float quantized = nearbyintf(input_row[feature_idx] / act_scale);
+                const float clamped = fminf(fmaxf(quantized, -127.0f), 127.0f);
                 const float weight = decode_ternary(packed, lane * 2);
-                acc += input_row[feature_idx] * weight;
+                acc += (clamped * act_scale) * weight;
             }
         }
     }
@@ -74,6 +84,7 @@ torch::Tensor bitnet_linear_cuda(
     TORCH_CHECK(input.scalar_type() == at::kFloat, "input must be float32");
     TORCH_CHECK(packed_weight.scalar_type() == at::kByte, "packed_weight must be uint8");
     TORCH_CHECK(weight_scale.scalar_type() == at::kFloat, "weight_scale must be float32");
+    TORCH_CHECK(input.dim() == 2, "input must be 2D [batch, in_features]");
 
     auto input_contig = input.contiguous();
     auto packed_contig = packed_weight.contiguous();

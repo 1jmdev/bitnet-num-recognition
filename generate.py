@@ -15,6 +15,7 @@ The image can be:
 """
 
 import argparse
+import statistics
 import sys
 import time
 from typing import Any, cast
@@ -24,7 +25,7 @@ import torch.nn.functional as F
 from torchvision import transforms
 from PIL import Image, ImageOps
 
-from models import build_fp16_model, load_bitnet_quantized
+from models import build_fp16_model, has_packed_bitnet_cuda, load_bitnet_quantized
 
 
 LABELS = [str(i) for i in range(10)]
@@ -93,30 +94,58 @@ def predict(model: Any, tensor: torch.Tensor, device: torch.device):
     return predicted, confidence, top5
 
 
+def synchronize(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
 def current_memory_mb(device: torch.device) -> float:
     if device.type == "cuda":
         return torch.cuda.memory_allocated(device) / 1e6
     return 0.0
 
 
-def warmup_and_measure(model: Any, tensor: torch.Tensor, device: torch.device):
+def benchmark_prediction(
+    model: Any,
+    tensor: torch.Tensor,
+    device: torch.device,
+    warmup_runs: int,
+    benchmark_runs: int,
+):
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-        torch.cuda.synchronize(device)
+        synchronize(device)
 
-    started_at = time.perf_counter()
-    predicted, confidence, top5 = predict(model, tensor, device)
+    predicted = confidence = top5 = None
+    warmup_started_at = time.perf_counter()
+    for _ in range(max(warmup_runs, 1)):
+        predicted, confidence, top5 = predict(model, tensor, device)
+    synchronize(device)
+    warmup_ms = (time.perf_counter() - warmup_started_at) * 1000.0
 
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
+    latencies_ms = []
+    for _ in range(max(benchmark_runs, 1)):
+        started_at = time.perf_counter()
+        predicted, confidence, top5 = predict(model, tensor, device)
+        synchronize(device)
+        latencies_ms.append((time.perf_counter() - started_at) * 1000.0)
 
-    elapsed_ms = (time.perf_counter() - started_at) * 1000.0
     memory_mb = current_memory_mb(device)
     peak_memory_mb = (
         torch.cuda.max_memory_allocated(device) / 1e6 if device.type == "cuda" else 0.0
     )
 
-    return predicted, confidence, top5, elapsed_ms, memory_mb, peak_memory_mb
+    return {
+        "predicted": predicted,
+        "confidence": confidence,
+        "top5": top5,
+        "warmup_ms": warmup_ms,
+        "mean_latency_ms": statistics.fmean(latencies_ms),
+        "median_latency_ms": statistics.median(latencies_ms),
+        "benchmark_runs": len(latencies_ms),
+        "infer_memory_mb": memory_mb,
+        "peak_memory_mb": peak_memory_mb,
+    }
 
 
 def print_result(predicted, confidence, top5, model_type, image_path):
@@ -140,14 +169,21 @@ def print_result(predicted, confidence, top5, model_type, image_path):
 
 
 def print_runtime_stats(
+    model_format: str,
     load_memory_mb: float,
     warmup_ms: float,
+    mean_latency_ms: float,
+    median_latency_ms: float,
+    benchmark_runs: int,
     infer_memory_mb: float,
     peak_memory_mb: float,
 ):
     print("  Runtime:")
+    print(f"    Model format : {model_format}")
     print(f"    Model memory : {load_memory_mb:.1f} MB")
     print(f"    Warmup time  : {warmup_ms:.2f} ms")
+    print(f"    Mean latency : {mean_latency_ms:.2f} ms ({benchmark_runs} runs)")
+    print(f"    Median       : {median_latency_ms:.2f} ms")
     print(f"    Infer memory : {infer_memory_mb:.1f} MB")
     print(f"    Peak memory  : {peak_memory_mb:.1f} MB")
     print()
@@ -158,6 +194,10 @@ def parse_args():
     p.add_argument("--model", required=True, help="path to saved model checkpoint")
     p.add_argument("--image", required=True, help="path to input image (PNG/JPG)")
     p.add_argument("--cpu", action="store_true", help="force CPU")
+    p.add_argument("--warmup-runs", type=int, default=3, help="number of warmup runs")
+    p.add_argument(
+        "--benchmark-runs", type=int, default=10, help="number of timed runs"
+    )
     return p.parse_args()
 
 
@@ -176,6 +216,9 @@ def main():
     print("  MNIST Digit Recognizer")
     print("  " + "─" * 40)
     print(f"  Device : {device}")
+    if device.type == "cuda":
+        packed_status = "available" if has_packed_bitnet_cuda() else "unavailable"
+        print(f"  Kernel : packed BitNet CUDA {packed_status}")
 
     # Load model
     try:
@@ -199,11 +242,37 @@ def main():
     print(f"  Image  : {args.image}  →  28×28 grayscale")
 
     # Predict
-    predicted, confidence, top5, warmup_ms, infer_memory_mb, peak_memory_mb = (
-        warmup_and_measure(model, tensor, device)
+    metrics = benchmark_prediction(
+        model,
+        tensor,
+        device,
+        warmup_runs=args.warmup_runs,
+        benchmark_runs=args.benchmark_runs,
     )
-    print_runtime_stats(load_memory_mb, warmup_ms, infer_memory_mb, peak_memory_mb)
-    print_result(predicted, confidence, top5, model_type, args.image)
+    model_format = (
+        "packed ternary CUDA inference"
+        if model_type == "BitNet 1.58b"
+        and device.type == "cuda"
+        and has_packed_bitnet_cuda()
+        else "dense runtime"
+    )
+    print_runtime_stats(
+        model_format,
+        load_memory_mb,
+        metrics["warmup_ms"],
+        metrics["mean_latency_ms"],
+        metrics["median_latency_ms"],
+        metrics["benchmark_runs"],
+        metrics["infer_memory_mb"],
+        metrics["peak_memory_mb"],
+    )
+    print_result(
+        metrics["predicted"],
+        metrics["confidence"],
+        metrics["top5"],
+        model_type,
+        args.image,
+    )
 
 
 if __name__ == "__main__":
