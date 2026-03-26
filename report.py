@@ -34,11 +34,15 @@ def print_report(fp16: BenchmarkResult, bitnet: BenchmarkResult):
     # ---- Model size ---------------------------------------------------------
     print("\n\033[1m  MODEL SIZE\033[0m")
     print(_SEP)
-    for r, is_quantized in [(fp16, False), (bitnet, True)]:
-        effective_mb = r.model_size_quantized_mb if is_quantized else r.model_size_mb
+    max_mb = max(fp16.model_size_mb, bitnet.model_size_quantized_mb) * 1.1
+    # FP16: show actual fp32 stored size; BitNet: show only the quantized size (what's on disk)
+    for r, size_mb, note in [
+        (fp16,   fp16.model_size_mb,            "fp32 weights"),
+        (bitnet, bitnet.model_size_quantized_mb, "int8 ternary, quantized on disk"),
+    ]:
         label = f"  {r.model_name:<18}"
-        bar   = _bar(effective_mb, max(fp16.model_size_mb, bitnet.model_size_mb) * 1.1)
-        print(f"{label}  {bar}  {effective_mb:>7.2f} MB   ({r.param_count:,} params)")
+        bar   = _bar(size_mb, max_mb)
+        print(f"{label}  {bar}  {size_mb:>7.2f} MB   ({r.param_count:,} params)  [{note}]")
 
     print()
     ratio = fp16.model_size_mb / bitnet.model_size_quantized_mb

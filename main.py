@@ -8,10 +8,11 @@ Usage:
 """
 
 import argparse
+import os
 import torch
 
 from dataset import get_dataloaders
-from models import build_fp16_model, build_bitnet_model, count_params, model_size_mb
+from models import build_fp16_model, build_bitnet_model, count_params, model_size_mb, save_bitnet_quantized
 from trainer import train_and_evaluate, BenchmarkResult
 from report import print_report, save_json
 
@@ -24,6 +25,7 @@ def parse_args():
     p.add_argument("--cpu",        action="store_true",   help="force CPU execution")
     p.add_argument("--no_amp",     action="store_true",   help="disable automatic mixed precision")
     p.add_argument("--output",     type=str,  default="results.json")
+    p.add_argument("--save_dir",   type=str,  default="checkpoints", help="directory to save trained models")
     return p.parse_args()
 
 
@@ -79,6 +81,12 @@ def main():
         device=device, use_amp=use_amp,
     )
 
+    # Save FP16 model
+    os.makedirs(args.save_dir, exist_ok=True)
+    fp16_path = os.path.join(args.save_dir, "fp16_model.pt")
+    torch.save(fp16_model.state_dict(), fp16_path)
+    print(f"  FP16 model saved → {fp16_path}")
+
     # =========================================================================
     #  1.58-bit BitNet model
     # =========================================================================
@@ -108,6 +116,10 @@ def main():
         epochs=args.epochs, lr=args.lr,
         device=device, use_amp=use_amp,
     )
+
+    # Save BitNet as quantized checkpoint (int8 weights, no latent FP32)
+    bitnet_path = os.path.join(args.save_dir, "bitnet_quantized.pt")
+    save_bitnet_quantized(bitnet_model, bitnet_path)
 
     del bitnet_model
     if device.type == 'cuda':

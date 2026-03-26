@@ -141,3 +141,57 @@ def model_size_mb(model: nn.Module, quantized: bool = False) -> float:
         else:
             total += n * 2  # fp16
     return total / 1e6
+
+
+def save_bitnet_quantized(model, path: str):
+    """
+    Save a BitNet model in its quantized form:
+      - Each BitLinear weight stored as int8 {-1,0,+1} + float32 scale
+      - Biases and LayerNorm params stay float32
+    No latent FP32 weights are stored — this is the actual deployed size.
+    """
+    import torch
+    checkpoint = {"type": "bitnet_quantized", "layers": {}}
+    bitlinear_prefixes = set()
+    for name, module in model.named_modules():
+        if isinstance(module, BitLinear):
+            bitlinear_prefixes.add(name)
+            w = module.weight.data.float()
+            scale = w.abs().mean() + 1e-8
+            w_q = (w / scale).round().clamp(-1, 1).to(torch.int8)
+            checkpoint["layers"][name] = {
+                "weight_int8": w_q,
+                "weight_scale": scale,
+                "bias": module.bias.data.clone() if module.bias is not None else None,
+                "in_features": module.in_features,
+                "out_features": module.out_features,
+            }
+    # Save LayerNorm and other non-BitLinear params
+    other_state = {}
+    for k, v in model.state_dict().items():
+        is_bitlinear = any(
+            k == f"{prefix}.weight" or k == f"{prefix}.bias"
+            for prefix in bitlinear_prefixes
+        )
+        if not is_bitlinear:
+            other_state[k] = v
+    checkpoint["other_state"] = other_state
+    torch.save(checkpoint, path)
+    print(f"  BitNet quantized checkpoint saved → {path}")
+
+
+def load_bitnet_quantized(path: str, device="cpu"):
+    """Load a quantized BitNet checkpoint for inference."""
+    import torch
+    checkpoint = torch.load(path, map_location=device, weights_only=False)
+    assert checkpoint["type"] == "bitnet_quantized", "Not a BitNet quantized checkpoint"
+    model = build_bitnet_model().to(device)
+    for name, module in model.named_modules():
+        if isinstance(module, BitLinear) and name in checkpoint["layers"]:
+            d = checkpoint["layers"][name]
+            w = d["weight_int8"].float().to(device) * d["weight_scale"].to(device)
+            module.weight = torch.nn.Parameter(w)
+            if d["bias"] is not None:
+                module.bias = torch.nn.Parameter(d["bias"].to(device))
+    model.load_state_dict(checkpoint["other_state"], strict=False)
+    return model
